@@ -13,8 +13,24 @@ type tcpConn struct {
 	codec  FrameCodec
 }
 
-func (c *tcpConn) ReadMessage() (Message, error) {
-	data, err := c.codec.ReadFrame(c.reader)
+func (c *tcpConn) ReadMessage(b *readReservation) (Message, error) {
+	var data []byte
+	var err error
+	if codec, ok := c.codec.(interface {
+		readFrame(*bufio.Reader, *readReservation) ([]byte, error)
+	}); ok {
+		data, err = codec.readFrame(c.reader, b)
+	} else {
+		// A custom codec owns its scratch space. Charge before copying and
+		// preserve its contract of delivering non-nil data even with EOF.
+		data, err = c.codec.ReadFrame(c.reader)
+		if data != nil {
+			if e := b.take(int64(len(data))); e != nil {
+				return Message{}, e
+			}
+			data = append([]byte{}, data...)
+		}
+	}
 	return Message{Type: BinaryMessage, Data: data}, err
 }
 func (c *tcpConn) WriteMessage(message Message, deadline time.Time) error {
@@ -44,16 +60,5 @@ func (s *Server) serveTCP(listener net.Listener) error {
 			conn.Close()
 			s.report(nil, "admit", err)
 		}
-	}
-}
-
-// Built-in codecs return uniquely owned payloads. Custom codecs retain the
-// conservative copy contract, even when they reuse a scratch buffer.
-func (c *tcpConn) ownsReadBuffers() bool {
-	switch c.codec.(type) {
-	case *rawCodec, *lineCodec, *lengthCodec:
-		return true
-	default:
-		return false
 	}
 }

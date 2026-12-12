@@ -151,38 +151,21 @@ func (s *Session) Send(ctx context.Context, message Message) error {
 	return err
 }
 func (s *Session) readLoop() (err error) {
+	reservation := readReservation{session: s}
+	defer reservation.release()
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("socketserver: read panic (%T)", p)
 		}
 	}()
 	for {
-		message, readErr := s.wire.ReadMessage()
+		message, readErr := s.wire.ReadMessage(&reservation)
 		if message.Data != nil {
-			size := int64(len(message.Data))
-			limit := s.server.options.MaxMessageBytes
-			if limit > 0 && size > limit {
-				return ErrMessageTooLarge
-			}
-			if budget := s.server.options.ReadQueueBytes; budget > 0 && s.queuedBytes.Add(size) > budget {
-				s.queuedBytes.Add(-size)
-				return ErrMessageTooLarge
-			} else if budget == 0 {
-				s.queuedBytes.Add(size)
-			}
-			if !reserveBytes(&s.server.readBytes, s.server.options.MaxReadBytes, size) {
-				s.queuedBytes.Add(-size)
-				return ErrReadBudgetExceeded
-			}
-			// A custom codec may borrow its buffer. The queue always owns its bytes.
-			if owner, ok := s.wire.(interface{ ownsReadBuffers() bool }); !ok || !owner.ownsReadBuffers() {
-				message.Data = append([]byte{}, message.Data...)
-			}
 			select {
 			case s.incoming <- message:
+				reservation.size = 0 // The consumer owns the charge now.
 				s.lastSeen.Store(time.Now().UnixNano())
 			case <-s.ctx.Done():
-				s.releaseMessage(message)
 				return s.ctx.Err()
 			}
 		}
@@ -201,6 +184,10 @@ func (s *Session) consumeLoop() {
 			return
 		case message, ok := <-s.incoming:
 			if !ok {
+				return
+			}
+			if s.ctx.Err() != nil {
+				s.releaseMessage(message)
 				return
 			}
 			if s.server.settings.hooks.OnMessage != nil {

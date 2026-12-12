@@ -15,12 +15,22 @@ type FrameCodec interface {
 type rawCodec struct{ size int }
 
 func (c *rawCodec) ReadFrame(r *bufio.Reader) ([]byte, error) {
-	data := make([]byte, c.size)
-	n, err := r.Read(data)
-	if n == 0 {
+	return c.readFrame(r, nil)
+}
+func (c *rawCodec) readFrame(r *bufio.Reader, b *readReservation) ([]byte, error) {
+	// Do not retain a full read buffer per queued tiny message.
+	if _, err := r.Peek(1); err != nil {
 		return nil, err
 	}
-	return data[:n], err
+	size := min(c.size, r.Buffered())
+	if err := b.take(int64(size)); err != nil {
+		return nil, err
+	}
+	data := make([]byte, size)
+	if _, err := io.ReadFull(r, data); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 func (c *rawCodec) WriteFrame(w io.Writer, data []byte) error { return writeAll(w, data) }
 
@@ -30,15 +40,24 @@ type lineCodec struct {
 }
 
 func (c *lineCodec) ReadFrame(r *bufio.Reader) ([]byte, error) {
-	var data []byte
+	return c.readFrame(r, nil)
+}
+func (c *lineCodec) readFrame(r *bufio.Reader, b *readReservation) ([]byte, error) {
+	data := []byte{}
 	for {
 		part, err := r.ReadSlice(c.delimiter)
-		if int64(len(data))+int64(len(part)) > c.limit+1 {
+		if err == nil {
+			part = part[:len(part)-1]
+		}
+		if int64(len(part)) > c.limit-int64(len(data)) {
 			return nil, ErrMessageTooLarge
+		}
+		if e := b.take(int64(len(part))); e != nil {
+			return nil, e
 		}
 		data = append(data, part...)
 		if err == nil {
-			return data[:len(data)-1], nil
+			return data, nil
 		}
 		if err == bufio.ErrBufferFull {
 			continue
@@ -59,13 +78,19 @@ func (c *lineCodec) WriteFrame(w io.Writer, data []byte) error {
 type lengthCodec struct{ limit int64 }
 
 func (c *lengthCodec) ReadFrame(r *bufio.Reader) ([]byte, error) {
+	return c.readFrame(r, nil)
+}
+func (c *lengthCodec) readFrame(r *bufio.Reader, b *readReservation) ([]byte, error) {
 	var header [4]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return nil, err
 	}
 	size := binary.BigEndian.Uint32(header[:])
-	if int64(size) > c.limit {
+	if int64(size) > c.limit || uint64(size) > uint64(^uint(0)>>1) {
 		return nil, ErrMessageTooLarge
+	}
+	if err := b.take(int64(size)); err != nil {
+		return nil, err
 	}
 	data := make([]byte, int(size))
 	_, err := io.ReadFull(r, data)

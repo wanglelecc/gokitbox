@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "test_files": 56,
-  "production_sha256": "a50e9491fd0b8b278edacfac262f27c2b5ccd1f8e5c809cc654401ccd878ee66",
-  "archive_sha256": "0560af6b91a05b9394480c9d10bdd1db226527848c315d614ff4cb9aa206fffb"
+  "test_files": 58,
+  "production_sha256": "5ada318fcb4b5105aee060f3dc506aa8cb070b14a6e35d0ce6cbce694e2558bb",
+  "archive_sha256": "7ed7c4fa182d69473f50550c0de6cdebe77a003e74fb0cd3f21df050d5b8e554"
 }

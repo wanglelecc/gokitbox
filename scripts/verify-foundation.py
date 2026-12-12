@@ -21,7 +21,20 @@ with tempfile.TemporaryDirectory(prefix='gokitbox-acceptance-') as temporary:
     work = pathlib.Path(temporary) / 'module'
     shutil.copytree(root, work, ignore=shutil.ignore_patterns('.git', '*_test.go', 'logs', 'log', 'bin', 'verification'))
     with tarfile.open(archive) as suite:
-        suite.extractall(work, filter='data')
+        # The macOS system Python may lack extractall(filter=...). Install only
+        # regular Go test sources, never archive links or production overrides.
+        members = suite.getmembers()
+        if len(members) != manifest['test_files']:
+            raise SystemExit('unexpected acceptance file count')
+        for member in members:
+            path = pathlib.PurePosixPath(member.name)
+            if (not member.isfile() or path.is_absolute() or '..' in path.parts
+                    or not path.name.endswith('_test.go') or '.git' in path.parts):
+                raise SystemExit('unexpected acceptance member')
+            target = work / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with suite.extractfile(member) as source, target.open('xb') as destination:
+                shutil.copyfileobj(source, destination)
     env = dict(os.environ, GOSUMDB='sum.golang.org')
     for args in [['go', 'build', './...'], ['go', 'build', '-tags=redis,jsoniter', './...'], ['go', 'vet', './...'], ['go', 'test', '-race', './...', '-count=1', '-timeout=120s']]:
         subprocess.run(args, cwd=work, env=env, check=True)

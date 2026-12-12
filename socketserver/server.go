@@ -34,7 +34,7 @@ type Server struct {
 	maintenanceMu                       sync.Mutex
 	maintenanceHeap                     maintenanceHeap
 	maintenanceWake                     chan struct{}
-	admitting                           int
+	admitting, upgrading                int
 	readBytes, writeBytes               atomic.Int64
 	maintenanceCalls, maintenanceErrors atomic.Uint64
 	maintenanceMaxDelay                 atomic.Int64
@@ -166,26 +166,52 @@ func (s *Server) Wait() error {
 	defer s.mu.Unlock()
 	return s.waitErr
 }
-func (s *Server) admit(wire wireConn) error {
+
+// reserveAdmission runs before sending a WebSocket 101. Slots cover the
+// upgrade, ID generation and OnConnect without double-counting a session.
+func (s *Server) reserveAdmission() error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.state != "running" {
-		s.mu.Unlock()
 		return ErrClosed
 	}
-	if limit := s.options.MaxConnections; limit > 0 && len(s.sessions)+len(s.pending) >= limit {
-		s.mu.Unlock()
+	if limit := s.options.MaxConnections; limit > 0 && len(s.sessions)+len(s.pending)+s.upgrading >= limit {
 		return ErrTooManyConnections
 	}
 	if limit := s.options.MaxPendingConnections; limit > 0 && s.admitting >= limit {
-		s.mu.Unlock()
 		return ErrTooManyConnections
 	}
+	s.upgrading++
 	s.admitting++
-	s.pending[wire] = struct{}{}
 	s.sessionsWG.Add(1)
+	return nil
+}
+
+// Passing nil rolls back the reservation on a failed or aborted handshake.
+// Stop waits for reserved upgrades, even if the HTTP server has hijacked them.
+func (s *Server) completeAdmission(wire wireConn) error {
+	s.mu.Lock()
+	s.upgrading--
+	if wire == nil || s.state != "running" {
+		s.admitting--
+		s.mu.Unlock()
+		if wire != nil {
+			wire.Close()
+		}
+		s.sessionsWG.Done()
+		return ErrClosed
+	}
+	s.pending[wire] = struct{}{}
 	s.mu.Unlock()
 	go s.takeOwnership(wire)
 	return nil
+}
+
+func (s *Server) admit(wire wireConn) error {
+	if err := s.reserveAdmission(); err != nil {
+		return err
+	}
+	return s.completeAdmission(wire)
 }
 func (s *Server) takeOwnership(wire wireConn) {
 	var id string

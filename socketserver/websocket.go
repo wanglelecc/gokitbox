@@ -1,6 +1,7 @@
 package socketserver
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"time"
@@ -8,11 +9,36 @@ import (
 	ws "github.com/gorilla/websocket"
 )
 
-type websocketConn struct{ conn *ws.Conn }
+type websocketConn struct {
+	conn    *ws.Conn
+	scratch []byte
+}
 
-func (c *websocketConn) ReadMessage() (Message, error) {
-	kind, data, err := c.conn.ReadMessage()
-	return Message{Type: MessageType(kind), Data: data}, err
+func (c *websocketConn) ReadMessage(b *readReservation) (Message, error) {
+	kind, reader, err := c.conn.NextReader()
+	if err != nil {
+		return Message{}, err
+	}
+	// Never dispatch bytes from a truncated or over-limit fragmented message.
+	if c.scratch == nil {
+		c.scratch = make([]byte, 1024)
+	}
+	data := []byte{}
+	for {
+		n, readErr := reader.Read(c.scratch)
+		if n > 0 {
+			if e := b.take(int64(n)); e != nil {
+				return Message{}, e
+			}
+			data = append(data, c.scratch[:n]...)
+		}
+		if readErr == io.EOF {
+			return Message{Type: MessageType(kind), Data: data}, nil
+		}
+		if readErr != nil {
+			return Message{}, readErr
+		}
+	}
 }
 func (c *websocketConn) WriteMessage(message Message, deadline time.Time) error {
 	if err := c.conn.SetWriteDeadline(deadline); err != nil {
@@ -40,6 +66,18 @@ func (s *Server) websocketHandler(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 	}
+	if err := s.reserveAdmission(); err != nil {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		s.report(nil, "admit", err)
+		return
+	}
+	reserved := true
+	defer func() {
+		if reserved {
+			s.completeAdmission(nil)
+		}
+	}()
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		s.report(nil, "upgrade", err)
@@ -48,10 +86,8 @@ func (s *Server) websocketHandler(w http.ResponseWriter, r *http.Request) {
 	if s.options.MaxMessageBytes > 0 {
 		conn.SetReadLimit(s.options.MaxMessageBytes)
 	}
-	if err = s.admit(&websocketConn{conn: conn}); err != nil {
-		conn.Close()
+	reserved = false
+	if err = s.completeAdmission(&websocketConn{conn: conn}); err != nil {
 		s.report(nil, "admit", err)
 	}
 }
-
-func (c *websocketConn) ownsReadBuffers() bool { return true }

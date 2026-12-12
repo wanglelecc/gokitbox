@@ -45,9 +45,20 @@ WithHTTPRoutes 可在 WS HTTP mux 上挂载应用路径；回调在绑定端口�
 - 每连接保留一个会话消费者和一个 reader，共约 2 个 goroutine；消费者仍按顺序执行，正常 EOF 排空与 TCP 半关闭响应语义保持。
 - 路由等维护回调由索引最小堆按到期时间排期，固定 MaintenanceWorkers 持续消费到期任务；忙时等待，不因小调度队列已满丢掉本轮任务。首次在半个至一个 interval 之间错峰，后续在 90%～100% interval 之间续期。回调耗时和排队仍可能造成实际延迟，需根据外部资源 TTL 留预算、观察 Stats，不承诺过载时准点完成。
 - DefaultOptions 使用 64 条读队列、1 MiB 每连接读取 payload 预算、128 MiB Server 读取预算、64 MiB Server 写入预算、256 个并发接管；0 表示禁用相应字节/接管上限。单会话 ReadQueueBytes 与 Server MaxReadBytes 均涵盖已预留、排队与正在处理的 payload，在 hook 返回/取消排空后释放。达到读预算则断开该会话，达到写预算返回 ErrQueueFull，不做隐式重放。
-- MaxWriteBytes 统计已接受 Send 调用的 payload 长度（含等待写入），返回时释放；不含调用者在进入 Send 前自行持有的内存。读预算在 transport 完成读取后预留，不能限制此前 WS 解码/自定义 codec 的临时分配。上述预算不是 RSS 硬上限；应同时配置 MaxMessageBytes、MaxConnections，并为内核、解码和 producer 缓冲预留内存。
-- MaxPendingConnections 覆盖 ID 生成和 OnConnect 执行阶段，避免下游慢时无界接管；WS upgrade 之前的 HTTP 握手不在此计数范围，应在入口单独限制。MaxConnections 覆盖接管、活动与排空阶段。
+- MaxWriteBytes 统计已接受 Send 调用的 payload 长度（含等待写入），返回时释放；不含调用者在进入 Send 前自行持有的内存。内置 length-prefix 解析头部后先预留整帧再申请内存，line 与 WS 在拼接各段前预留，raw 按实际读到的长度计入。半帧中止、读取失败和取消会退还额度，截断的 WS 消息不会交给业务层。预算不含连接固定缓冲、分配器扩容、内核和自定义 codec 内部内存，仍应限制消息大小和总连接数。
+- MaxPendingConnections 覆盖 WS Upgrade、ID 生成和 OnConnect。容量不足时 WebSocket 返回 HTTP 503 和 Retry-After，失败握手回收名额。HTTP 头部接收阶段仍需入口限流。MaxConnections 覆盖接管、活动与排空阶段。
 - 内置 TCP codec 和 WS 每次读取返回独立 payload，核心直接转移所有权；自定义 codec 仍安全复制，复用 scratch buffer 不会覆盖已入队消息。没有引入无界 buffer pool。
 - `srv.Stats()` 提供 Connections、PendingConnections、ReadBytes、WriteBytes、MaintenancePending、MaintenanceCalls、MaintenanceErrors、MaintenanceMaxDelay，可供应用指标系统采集。维护计数/最大调度延迟自实例启动累计，Pending 只统计堆中等待项，不含正在派发/执行项；快照各字段并非跨资源事务。
 
 容量优化不会自动提高 MaxConnections，也不把配置上限当作生产容量。目标主机需验证真实 Redis/Kafka、日志、消息频率、故障恢复与长期路由有效性。
+
+### 可选的环回容量检查
+
+在临时副本解开仓库验收包后执行以下命令。测试同时持有客户端和服务端，需至少 2 万个可用文件描述符和 1 万个可用本地端口。避免在业务主机上运行。
+
+```sh
+tar -xzf verification/foundation-suite-v1.tar.gz
+GOKITBOX_CAPACITY_PROBE=1 go test -v ./socketserver -run '^TestLoopbackCapacity$' -count=1 -timeout=90s
+```
+
+该检查使用 1 万条 length-prefix TCP 连接、64 个请求协程和 128 字节载荷，共校验 5 万次响应。检查结束后连接、字节和排队维护任务均应归零。延迟统计只包含本机短时往返，未包含代理、Redis、Kafka、业务处理和生产网络。
