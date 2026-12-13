@@ -48,7 +48,7 @@ WithHTTPRoutes 可在 WS HTTP mux 上挂载应用路径；回调在绑定端口�
 - MaxWriteBytes 统计已接受 Send 调用的 payload 长度（含等待写入），返回时释放；不含调用者在进入 Send 前自行持有的内存。内置 length-prefix 解析头部后先预留整帧再申请内存，line 与 WS 在拼接各段前预留，raw 按实际读到的长度计入。半帧中止、读取失败和取消会退还额度，截断的 WS 消息不会交给业务层。预算不含连接固定缓冲、分配器扩容、内核和自定义 codec 内部内存，仍应限制消息大小和总连接数。
 - MaxPendingConnections 覆盖 WS Upgrade、ID 生成和 OnConnect。容量不足时 WebSocket 返回 HTTP 503 和 Retry-After，失败握手回收名额。HTTP 头部接收阶段仍需入口限流。MaxConnections 覆盖接管、活动与排空阶段。
 - 内置 TCP codec 和 WS 每次读取返回独立 payload，核心直接转移所有权；自定义 codec 仍安全复制，复用 scratch buffer 不会覆盖已入队消息。没有引入无界 buffer pool。
-- `srv.Stats()` 提供 Connections、PendingConnections、ReadBytes、WriteBytes、MaintenancePending、MaintenanceCalls、MaintenanceErrors、MaintenanceMaxDelay，可供应用指标系统采集。维护计数/最大调度延迟自实例启动累计，Pending 只统计堆中等待项，不含正在派发/执行项；快照各字段并非跨资源事务。
+- `srv.Stats()` 提供 Connections、PendingConnections、ReadBytes、WriteBytes、MaintenancePending、MaintenanceCalls、MaintenanceErrors、MaintenanceCanceled、MaintenanceMaxDelay，可供应用指标系统采集。会话关闭或服务器停止导致维护回调返回 context.Canceled 时单独记录取消次数，超时及独立错误仍计入失败。维护计数/最大调度延迟自实例启动累计，Pending 只统计堆中等待项，不含正在派发/执行项；快照各字段并非跨资源事务。
 
 容量优化不会自动提高 MaxConnections，也不把配置上限当作生产容量。目标主机需验证真实 Redis/Kafka、日志、消息频率、故障恢复与长期路由有效性。
 

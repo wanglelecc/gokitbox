@@ -37,6 +37,7 @@ type Server struct {
 	admitting, upgrading                int
 	readBytes, writeBytes               atomic.Int64
 	maintenanceCalls, maintenanceErrors atomic.Uint64
+	maintenanceCanceled                 atomic.Uint64
 	maintenanceMaxDelay                 atomic.Int64
 	waitErr, stopErr                    error
 	shutdownCtx                         context.Context

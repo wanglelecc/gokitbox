@@ -124,7 +124,14 @@ func (s *Server) maintenanceWorker() {
 				}
 				err := session.hook(func(ctx context.Context) error { return s.settings.hooks.OnMaintain(ctx, session) })
 				s.maintenanceCalls.Add(1)
-				if err != nil {
+				// A session may close between dispatch and the hook returning.
+				// Count cancellation separately without hiding deadlines, independent
+				// hook failures, or joined errors containing a cancellation.
+				// The session context is canceled only by Close or server shutdown.
+				// Shutdown cancels the parent before closing individual connections.
+				if err == context.Canceled && session.ctx.Err() == context.Canceled {
+					s.maintenanceCanceled.Add(1)
+				} else if err != nil {
 					s.maintenanceErrors.Add(1)
 					s.report(session, "maintain", err)
 				}
