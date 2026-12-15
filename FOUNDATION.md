@@ -8,7 +8,12 @@ adapters together; do not mix old/new ID generators or RPC authentication in a r
 `uSnowflake.New` owns an exclusive node lease and persistent, disjoint timestamp windows.
 The Redis allocator shares a project-wide pool across all roles, retains high-water marks,
 fails on capacity/ownership/coordinator errors, and never uses modulo/random fallback.
-Renewal failure is surfaced by `Wait`; gokit supervises it and shuts down the application.
+Redis renews the owner token separately without consuming a timestamp window. Transport,
+pool saturation and context timeout errors suspend issuance until a fresh proof arrives
+within the last confirmed lease (Redis: 10 seconds, measured conservatively from request
+start). Failed checks retry every 200 ms within that deadline. Expiry, ownership loss,
+closed clients and unknown errors terminate the generator and surface via `Wait`.
+Providers implementing only `Reserve` retain the old combined allocation/renewal behavior.
 Clock regression stops ID generation. A normal close releases ownership but retains the
 high-water mark, so a replacement must advance beyond the old reserved window.
 

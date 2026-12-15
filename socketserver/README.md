@@ -45,6 +45,7 @@ WithHTTPRoutes 可在 WS HTTP mux 上挂载应用路径；回调在绑定端口�
 - 每连接保留一个会话消费者和一个 reader，共约 2 个 goroutine；消费者仍按顺序执行，正常 EOF 排空与 TCP 半关闭响应语义保持。
 - 路由等维护回调由索引最小堆按到期时间排期，固定 MaintenanceWorkers 持续消费到期任务；忙时等待，不因小调度队列已满丢掉本轮任务。首次在半个至一个 interval 之间错峰，后续在 90%～100% interval 之间续期。回调耗时和排队仍可能造成实际延迟，需根据外部资源 TTL 留预算、观察 Stats，不承诺过载时准点完成。
 - DefaultOptions 使用 64 条读队列、1 MiB 每连接读取 payload 预算、128 MiB Server 读取预算、64 MiB Server 写入预算、256 个并发接管；0 表示禁用相应字节/接管上限。单会话 ReadQueueBytes 与 Server MaxReadBytes 均涵盖已预留、排队与正在处理的 payload，在 hook 返回/取消排空后释放。达到读预算则断开该会话，达到写预算返回 ErrQueueFull，不做隐式重放。
+- Session.SendGuarded 可在获得写锁后、触及底层连接前执行一次业务复核。回调应遵守传入的超时，禁止递归写同一会话。复核失败返回可用 errors.Is 识别的 ErrWriteRejected，原错误保留，写入额度释放，不关闭会话。复核无法撤回已进入底层网络的消息，应用仍需幂等处理。
 - MaxWriteBytes 统计已接受 Send 调用的 payload 长度（含等待写入），返回时释放；不含调用者在进入 Send 前自行持有的内存。内置 length-prefix 解析头部后先预留整帧再申请内存，line 与 WS 在拼接各段前预留，raw 按实际读到的长度计入。半帧中止、读取失败和取消会退还额度，截断的 WS 消息不会交给业务层。预算不含连接固定缓冲、分配器扩容、内核和自定义 codec 内部内存，仍应限制消息大小和总连接数。
 - MaxPendingConnections 覆盖 WS Upgrade、ID 生成和 OnConnect。容量不足时 WebSocket 返回 HTTP 503 和 Retry-After，失败握手回收名额。HTTP 头部接收阶段仍需入口限流。MaxConnections 覆盖接管、活动与排空阶段。
 - 内置 TCP codec 和 WS 每次读取返回独立 payload，核心直接转移所有权；自定义 codec 仍安全复制，复用 scratch buffer 不会覆盖已入队消息。没有引入无界 buffer pool。

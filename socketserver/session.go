@@ -84,6 +84,16 @@ func (s *Session) close(reason CloseReason, cancel bool) {
 	}
 }
 func (s *Session) Send(ctx context.Context, message Message) error {
+	return s.SendGuarded(ctx, message, nil)
+}
+
+// ErrWriteRejected identifies a failed gate check. No bytes reached the wire.
+var ErrWriteRejected = errors.New("socketserver: pre-write check rejected")
+
+// SendGuarded runs check under the session's write gate. The check must honor
+// the supplied deadline and must not send on the same session recursively.
+// A failed check releases the queue budget without closing the connection.
+func (s *Session) SendGuarded(ctx context.Context, message Message, check func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -127,6 +137,17 @@ func (s *Session) Send(ctx context.Context, message Message) error {
 	}
 	if err := callCtx.Err(); err != nil {
 		return err
+	}
+	if check != nil {
+		if err := invoke(func() error { return check(callCtx) }); err != nil {
+			return errors.Join(ErrWriteRejected, err)
+		}
+		if s.Closed() || s.ctx.Err() != nil {
+			return errors.Join(ErrWriteRejected, ErrClosed)
+		}
+		if err := callCtx.Err(); err != nil {
+			return errors.Join(ErrWriteRejected, err)
+		}
 	}
 	cancelled := make(chan struct{})
 	stop := context.AfterFunc(callCtx, func() { s.Close(CloseReason{Code: "write_timeout", Err: callCtx.Err()}); close(cancelled) })

@@ -6,11 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/redis/go-redis/v9"
-	"github.com/wanglelecc/gokitbox/tools/uSnowflake"
+	"io"
+	"net"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/redis/go-redis/v9"
+	"github.com/wanglelecc/gokitbox/tools/uSnowflake"
 )
 
 type RedisNodeProvider struct {
@@ -51,10 +54,15 @@ for node=0,1023 do
  end
 end
 return redis.error_reply('ID_POOL_EXHAUSTED')`
-const reserveNodeScript = `
+const verifyNodeLease = `
 if redis.call('HGET',KEYS[1],'initialized')~='1' then return redis.error_reply('ID_POOL_NOT_INITIALIZED') end
 local t=redis.call('TIME');local now=t[1]*1000+math.floor(t[2]/1000)
 if redis.call('HGET',KEYS[1],'owner:'..ARGV[1])~=ARGV[2] or tonumber(redis.call('HGET',KEYS[1],'until:'..ARGV[1]) or '0')<=now then return redis.error_reply('ID_LEASE_LOST') end
+`
+const renewNodeScript = verifyNodeLease + `
+redis.call('HSET',KEYS[1],'until:'..ARGV[1],now+10000)
+return 10000`
+const reserveNodeScript = verifyNodeLease + `
 local start=math.max(now,tonumber(redis.call('HGET',KEYS[1],'high:'..ARGV[1]) or '0')+1)
 if start>now+2000 then return redis.error_reply('ID_CLOCK_OR_RATE_LIMIT') end
 local finish=start+999
@@ -84,10 +92,28 @@ type nodeReservation struct {
 	node       int64
 }
 
+// Keep logical ownership errors and closed clients terminal. A transport
+// failure may hide a committed reservation, so only a new proof can resume.
+func leaseError(err error) error {
+	var network net.Error
+	if errors.Is(err, redis.ErrPoolTimeout) || errors.Is(err, redis.ErrPoolExhausted) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &network) {
+		return errors.Join(uSnowflake.ErrTemporary, err)
+	}
+	return err
+}
+
+func (l *nodeReservation) Renew(ctx context.Context) (time.Duration, error) {
+	millis, err := l.client.Eval(ctx, renewNodeScript, []string{l.key}, l.node, l.token).Int64()
+	if err != nil {
+		return 0, leaseError(err)
+	}
+	return time.Duration(millis) * time.Millisecond, nil
+}
+
 func (l *nodeReservation) Reserve(ctx context.Context) (uSnowflake.Window, error) {
 	values, err := l.client.Eval(ctx, reserveNodeScript, []string{l.key}, l.node, l.token).Slice()
 	if err != nil {
-		return uSnowflake.Window{}, err
+		return uSnowflake.Window{}, leaseError(err)
 	}
 	if len(values) != 2 {
 		return uSnowflake.Window{}, errors.New("snowflake: invalid reservation response")
